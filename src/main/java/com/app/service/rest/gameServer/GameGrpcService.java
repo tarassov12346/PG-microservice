@@ -2,35 +2,52 @@ package com.app.service.rest.gameServer;
 
 import com.app.service.grpc.*;
 import com.app.service.rest.gameServer.daoservice.DaoGameService;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import net.devh.boot.grpc.server.service.GrpcService;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @GrpcService
 @Slf4j
 public class GameGrpcService extends GameIntegrationServiceGrpc.GameIntegrationServiceImplBase {
+
     private final DaoGameService daoGameService;
+
+    // ИНЖЕНЕРНОЕ РЕШЕНИЕ (Защита от побега в ForkJoinPool.commonPool):
+    // Вызов CompletableFuture.supplyAsync(task) БЕЗ экзекьютора отправляет задачи
+    // в системный пул ОС (commonPool), размер которого ограничен ядрами CPU.
+    // Передача Executors.newVirtualThreadPerTaskExecutor() гарантирует, что все
+    // параллельные подзапросы останутся внутри Project Loom.
+    private final ExecutorService virtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
     public GameGrpcService(DaoGameService daoGameService) {
         this.daoGameService = daoGameService;
     }
 
+    @PreDestroy
+    public void shutdown() {
+        virtualExecutor.close();
+    }
+
     @Override
     public void getGameScore(PlayerRequest request, StreamObserver<GameScoreResponse> responseObserver) {
-        log.info("🛰️ ПОЛУЧЕН gRPC ЗАПРОС ОТ ТЕТРИСА ДЛЯ: {}", request.getPlayerName());
+        log.info("🛰️ ПОЛУЧЕН gRPC ЗАПРОС getGameScore ДЛЯ: {}", request.getPlayerName());
         String name = request.getPlayerName();
 
         try {
-            // Запускаем все 4 запроса параллельно на виртуальных потоках
-            var bestPlayerFuture = CompletableFuture.supplyAsync(daoGameService::getBestPlayer);
-            var bestScoreFuture = CompletableFuture.supplyAsync(daoGameService::getBestScore);
-            var playerBestFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerBestScore(name));
-            var playerAttemptsFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerAttemptsNumber(name));
+            // Запускаем 4 независимых запроса параллельно на виртуальных потоках Loom
+            var bestPlayerFuture = CompletableFuture.supplyAsync(daoGameService::getBestPlayer, virtualExecutor);
+            var bestScoreFuture = CompletableFuture.supplyAsync(daoGameService::getBestScore, virtualExecutor);
+            var playerBestFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerBestScore(name), virtualExecutor);
+            var playerAttemptsFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerAttemptsNumber(name), virtualExecutor);
 
-            // Ждем выполнения всех задач (блокировка виртуального потока бесплатна)
+            // Ожидание на виртуальном потоке не блокирует carrier thread ОС
             CompletableFuture.allOf(bestPlayerFuture, bestScoreFuture, playerBestFuture, playerAttemptsFuture).join();
 
             GameScoreResponse response = GameScoreResponse.newBuilder()
@@ -44,52 +61,62 @@ public class GameGrpcService extends GameIntegrationServiceGrpc.GameIntegrationS
             responseObserver.onCompleted();
         } catch (Exception e) {
             log.error("❌ Ошибка при параллельном сборе статистики: {}", e.getMessage());
-            responseObserver.onError(e);
+            responseObserver.onError(Status.INTERNAL
+                    .withDescription("Failed to fetch player stats")
+                    .withCause(e)
+                    .asRuntimeException());
         }
     }
 
-
     @Override
     public void getAllGames(Empty request, StreamObserver<AllGamesResponse> responseObserver) {
-        log.info("🛰️ gRPC СЕРВЕР: Получен запрос на весь список игр");
+        log.info("🛰️ gRPC СЕРВЕР: Получен запрос на весь список игр (getAllGames)");
         try {
-            // 1. Получаем список из твоего DAO (убедись, что метод возвращает List<Game>)
             var allGamesFromDb = daoGameService.getAllGames();
 
-            // 2. Маппим наши Entity/POJO в gRPC сообщения GameResponse
             List<GameResponse> protoGames = allGamesFromDb.stream()
                     .map(game -> GameResponse.newBuilder()
-                            .setId(game.getId()) // Если id в БД - Long, gRPC int64 его примет
+                            .setId(game.getId())
                             .setPlayerName(game.getPlayerName())
                             .setPlayerScore(game.getPlayerScore())
                             .build())
                     .toList();
-            // 3. Собираем финальный ответ
+
             AllGamesResponse response = AllGamesResponse.newBuilder()
-                    .addAllGames(protoGames) // ВАЖНО: заполняем repeated поле
+                    .addAllGames(protoGames)
                     .build();
+
             log.info("🛰️ gRPC СЕРВЕР: Отправляем {} записей", protoGames.size());
             responseObserver.onNext(response);
             responseObserver.onCompleted();
         } catch (Exception e) {
             log.error("❌ Ошибка на gRPC сервере: {}", e.getMessage());
-            responseObserver.onError(e);
+            responseObserver.onError(Status.INTERNAL
+                    .withDescription("Failed to fetch leaderboard")
+                    .withCause(e)
+                    .asRuntimeException());
         }
     }
 
     @Override
     public void doRecord(GameRecordRequest request, StreamObserver<Empty> responseObserver) {
-        log.info("📥 gRPC СЕРВЕР: Пишем рекорд для {}", request.getPlayerName());
+        log.info("📥 gRPC СЕРВЕР: Пишем рекорд {} для {}", request.getPlayerScore(), request.getPlayerName());
+        try {
+            var game = new com.app.service.rest.gameServer.model.Game();
+            game.setPlayerName(request.getPlayerName());
+            game.setPlayerScore(request.getPlayerScore());
 
-        // 1. Создаем объект (исправляем конструктор)
-        var game = new com.app.service.rest.gameServer.model.Game();
-        game.setPlayerName(request.getPlayerName());
-        game.setPlayerScore(request.getPlayerScore());
+            daoGameService.recordScore(game);
 
-        // 2. Вызываем метод DAO
-        daoGameService.recordScore(game);
-
-        responseObserver.onNext(Empty.newBuilder().build());
-        responseObserver.onCompleted();
+            responseObserver.onNext(Empty.newBuilder().build());
+            responseObserver.onCompleted();
+        } catch (Exception e) {
+            log.error("❌ Ошибка при записи счета: {}", e.getMessage());
+            // Обязательно возвращаем статус ошибки в gRPC, иначе клиент зависнет до таймаута
+            responseObserver.onError(Status.INTERNAL
+                    .withDescription("Failed to record game score")
+                    .withCause(e)
+                    .asRuntimeException());
+        }
     }
 }
