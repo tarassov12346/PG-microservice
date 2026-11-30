@@ -42,6 +42,10 @@ public class GameGrpcService extends GameIntegrationServiceGrpc.GameIntegrationS
 
         try {
             // Запускаем 4 независимых запроса параллельно на виртуальных потоках Loom
+            // CompletableFuture.supplyAsync(supplier) по умолчанию использует
+            // общий пул тяжелых системных потоков (ForkJoinPool.commonPool()),
+            // но если передать в него второй аргумент — Executors.newVirtualThreadPerTaskExecutor(),
+            // задача гарантированно запустится в виртуальном потоке Project Loom и не «утечет» в системный пул.
             var bestPlayerFuture = CompletableFuture.supplyAsync(daoGameService::getBestPlayer, virtualExecutor);
             var bestScoreFuture = CompletableFuture.supplyAsync(daoGameService::getBestScore, virtualExecutor);
             var playerBestFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerBestScore(name), virtualExecutor);

@@ -21,7 +21,11 @@ public interface GameRepository extends JpaRepository<Game, Long> {
     @Query("DELETE FROM Game g WHERE g.playerName = :name")
     int deleteByPlayerName(@Param("name") String name);
 
-    // Возвращает только 1 строку (LIMIT 1) вместо загрузки всей таблицы для поиска лидера
+    // ИНЖЕНЕРНОЕ РЕШЕНИЕ (Поиск абсолютного чемпиона через Index Scan + LIMIT 1):
+    // Spring Data транслирует имя метода в SQL: SELECT ... FROM games ORDER BY score DESC LIMIT 1.
+    // Благодаря индексу idx_games_score (score DESC), PostgreSQL мгновенно снимает первую запись
+    // с вершины B-Tree индекса без сортировки всей таблицы (Sort) и выгрузки лишних строк в RAM.
+    // Возврат Optional<Game> безопасно обрабатывает пустую таблицу при первом запуске.
     Optional<Game> findFirstByOrderByPlayerScoreDesc();
 
     // Агрегация на стороне PostgreSQL: по сети передаются 4 байта (Integer) вместо всей таблицы
