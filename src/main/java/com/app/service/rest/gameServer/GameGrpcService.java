@@ -52,6 +52,7 @@ public class GameGrpcService extends GameIntegrationServiceGrpc.GameIntegrationS
             var playerAttemptsFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerAttemptsNumber(name), virtualExecutor);
 
             // Ожидание на виртуальном потоке не блокирует carrier thread ОС
+            // Барьер синхронизации (allOf): фиксирует единую точку ожидания всей параллельной пачки.
             CompletableFuture.allOf(bestPlayerFuture, bestScoreFuture, playerBestFuture, playerAttemptsFuture).join();
 
             GameScoreResponse response = GameScoreResponse.newBuilder()
