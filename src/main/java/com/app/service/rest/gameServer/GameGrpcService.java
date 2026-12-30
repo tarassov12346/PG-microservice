@@ -36,12 +36,11 @@ public class GameGrpcService extends GameIntegrationServiceGrpc.GameIntegrationS
         String name = request.getPlayerName();
 
         try {
-            //в CompletableFuture идеально supplyAsync для таких задач как получение данных: сходить по gRPC/HTTP за DTO, достать запись из базы, посчитать формулу
-            // Запускаем 4 независимых запроса параллельно на виртуальных потоках Loom
-            // CompletableFuture.supplyAsync(supplier) по умолчанию использует
-            // общий пул тяжелых системных потоков (ForkJoinPool.commonPool()),
-            // но если передать в него второй аргумент — Executors.newVirtualThreadPerTaskExecutor(),
-            // задача гарантированно запустится в виртуальном потоке Project Loom и не «утечет» в системный пул.
+            // Запускаем 4 независимых запроса на получение данных параллельно через supplyAsync.
+            // Без второго аргумента CompletableFuture.supplyAsync(supplier) по умолчанию использует
+            // общий пул системных потоков (ForkJoinPool.commonPool()), ограниченный ядрами CPU.
+            // Передача управляемого Spring-ом applicationTaskExecutor гарантирует, что все
+            // подзапросы выполнятся на виртуальных потоках Project Loom и не «утекут» в commonPool.
             var bestPlayerFuture = CompletableFuture.supplyAsync(daoGameService::getBestPlayer, applicationTaskExecutor);
             var bestScoreFuture = CompletableFuture.supplyAsync(daoGameService::getBestScore, applicationTaskExecutor);
             var playerBestFuture = CompletableFuture.supplyAsync(() -> daoGameService.getPlayerBestScore(name), applicationTaskExecutor);
